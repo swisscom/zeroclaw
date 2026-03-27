@@ -1745,15 +1745,7 @@ async fn fetch_live_models_for_provider_async(
     api_key: &str,
     provider_api_url: Option<&str>,
 ) -> Result<Vec<String>> {
-    let provider_name = provider_name.to_string();
-    let api_key = api_key.to_string();
-    let provider_api_url = provider_api_url.map(ToString::to_string);
-
-    tokio::task::spawn_blocking(move || {
-        fetch_live_models_for_provider(&provider_name, &api_key, provider_api_url.as_deref())
-    })
-    .await
-    .map_err(|error| anyhow::anyhow!("model fetch task failed: {error}"))?
+    fetch_live_models_for_provider(provider_name, api_key, provider_api_url).await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
