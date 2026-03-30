@@ -801,6 +801,7 @@ fn canonical_provider_name(provider_name: &str) -> &str {
         "together" => "together-ai",
         "google" | "google-gemini" => "gemini",
         "github-copilot" => "copilot",
+        "swiss_ai_platform" => "swiss-ai-platform",
         "openai_codex" | "codex" => "openai-codex",
         "kimi_coding" | "kimi_for_coding" => "kimi-code",
         "nvidia-nim" | "build.nvidia.com" => "nvidia",
@@ -843,6 +844,7 @@ fn default_model_for_provider(provider: &str) -> String {
     match canonical_provider_name(provider) {
         "anthropic" => "claude-sonnet-4-5-20250929".into(),
         "openai" => "gpt-5.2".into(),
+        "swiss-ai-platform" => "your-model-name".into(),
         "openai-codex" => "gpt-5-codex".into(),
         "venice" => "zai-org-glm-5".into(),
         "groq" => "llama-3.3-70b-versatile".into(),
@@ -935,6 +937,10 @@ fn curated_models_for_provider(provider_name: &str) -> Vec<(String, String)> {
                 "GPT-5.2 Codex (agentic coding)".to_string(),
             ),
         ],
+        "swiss-ai-platform" => vec![(
+            "your-model-name".to_string(),
+            "Swiss AI Platform deployment model ID (replace with your tenant model)".to_string(),
+        )],
         "openai-codex" => vec![
             (
                 "gpt-5-codex".to_string(),
@@ -1343,6 +1349,7 @@ fn supports_live_model_fetch(provider_name: &str) -> bool {
             | "glm"
             | "zai"
             | "qwen"
+            | "swiss-ai-platform"
             | "nvidia"
             | "opencode-go"
     )
@@ -1647,7 +1654,10 @@ fn resolve_live_models_endpoint(
         }
     }
 
-    if canonical_provider_name(provider_name) == "openai-codex" {
+    if matches!(
+        canonical_provider_name(provider_name),
+        "openai-codex" | "swiss-ai-platform"
+    ) {
         if let Some(url) = provider_api_url
             .map(str::trim)
             .filter(|url| !url.is_empty())
@@ -2330,7 +2340,7 @@ async fn setup_provider(workspace_dir: &Path) -> Result<(String, String, String,
         "⭐ Recommended (OpenRouter, Venice, Anthropic, OpenAI, Gemini)",
         "⚡ Fast inference (Groq, Fireworks, Together AI, NVIDIA NIM)",
         "🌐 Gateway / proxy (Vercel AI, Cloudflare AI, Amazon Bedrock)",
-        "🔬 Specialized (Moonshot/Kimi, GLM/Zhipu, MiniMax, Qwen/DashScope, Qianfan, Z.AI, Synthetic, OpenCode Zen, Cohere)",
+        "🔬 Specialized (Swiss AI Platform, Moonshot/Kimi, GLM/Zhipu, MiniMax, Qwen/DashScope, Qianfan, Z.AI, Synthetic, OpenCode Zen, Cohere)",
         "🏠 Local / private (Ollama, llama.cpp server, vLLM — no API key needed)",
         "🔧 Custom — bring your own OpenAI-compatible API",
     ];
@@ -2384,6 +2394,10 @@ async fn setup_provider(workspace_dir: &Path) -> Result<(String, String, String,
             ("bedrock", "Amazon Bedrock — AWS managed models"),
         ],
         3 => vec![
+            (
+                "swiss-ai-platform",
+                "Swiss AI Platform — OpenAI-compatible tenant endpoint",
+            ),
             (
                 "kimi-code",
                 "Kimi Code — coding-optimized Kimi API (KimiCLI)",
@@ -2647,6 +2661,46 @@ async fn setup_provider(workspace_dir: &Path) -> Result<(String, String, String,
             print_bullet(&format!(
                 "No API key provided. Set {} later only if your server requires authentication.",
                 style("OSAURUS_API_KEY").yellow()
+            ));
+        }
+
+        key
+    } else if canonical_provider_name(provider_name) == "swiss-ai-platform" {
+        let raw_url: String = Input::new()
+            .with_prompt("  Swiss AI Platform API base URL")
+            .default("https://api.swisscom.com/layer/your-scope/your-model/v1")
+            .interact_text()?;
+
+        let normalized_url = raw_url.trim().trim_end_matches('/').to_string();
+        if normalized_url.is_empty() {
+            anyhow::bail!("Swiss AI Platform API base URL cannot be empty.");
+        }
+        let parsed = reqwest::Url::parse(&normalized_url)
+            .context("Swiss AI Platform API base URL must be a valid URL")?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            anyhow::bail!("Swiss AI Platform API base URL must use http:// or https://");
+        }
+        provider_api_url = Some(normalized_url.clone());
+
+        print_bullet(&format!(
+            "Using Swiss AI Platform endpoint: {}",
+            style(&normalized_url).cyan()
+        ));
+        print_bullet(&format!(
+            "Set {} later if you prefer environment-based config.",
+            style("SWISS_AI_PLATFORM_API_URL").yellow()
+        ));
+        println!();
+
+        let key: String = Input::new()
+            .with_prompt("  Paste your Swiss AI Platform API key (or press Enter to skip)")
+            .allow_empty(true)
+            .interact_text()?;
+
+        if key.trim().is_empty() {
+            print_bullet(&format!(
+                "Skipped. Set {} or edit config.toml later.",
+                style("SWISS_AI_PLATFORM_API_KEY").yellow()
             ));
         }
 
@@ -3076,6 +3130,7 @@ fn provider_env_var(name: &str) -> &'static str {
         "openrouter" => "OPENROUTER_API_KEY",
         "anthropic" => "ANTHROPIC_API_KEY",
         "openai-codex" | "openai" => "OPENAI_API_KEY",
+        "swiss-ai-platform" => "SWISS_AI_PLATFORM_API_KEY",
         "ollama" => "OLLAMA_API_KEY",
         "llamacpp" => "LLAMACPP_API_KEY",
         "sglang" => "SGLANG_API_KEY",
@@ -6871,6 +6926,10 @@ mod tests {
             "anthropic/claude-sonnet-4.6"
         );
         assert_eq!(default_model_for_provider("openai"), "gpt-5.2");
+        assert_eq!(
+            default_model_for_provider("swiss-ai-platform"),
+            "your-model-name"
+        );
         assert_eq!(default_model_for_provider("openai-codex"), "gpt-5-codex");
         assert_eq!(
             default_model_for_provider("anthropic"),
@@ -6940,6 +6999,10 @@ mod tests {
         assert_eq!(canonical_provider_name("aws-bedrock"), "bedrock");
         assert_eq!(canonical_provider_name("build.nvidia.com"), "nvidia");
         assert_eq!(canonical_provider_name("llama.cpp"), "llamacpp");
+        assert_eq!(
+            canonical_provider_name("swiss_ai_platform"),
+            "swiss-ai-platform"
+        );
     }
 
     #[test]
@@ -7086,6 +7149,7 @@ mod tests {
         assert!(supports_live_model_fetch("astrai"));
         assert!(supports_live_model_fetch("avian"));
         assert!(supports_live_model_fetch("venice"));
+        assert!(supports_live_model_fetch("swiss-ai-platform"));
         assert!(supports_live_model_fetch("glm-cn"));
         assert!(supports_live_model_fetch("qwen-intl"));
         assert!(!supports_live_model_fetch("minimax-cn"));
@@ -7227,6 +7291,13 @@ mod tests {
         assert_eq!(
             resolve_live_models_endpoint("llamacpp", Some("http://127.0.0.1:8033/v1/models")),
             Some("http://127.0.0.1:8033/v1/models".to_string())
+        );
+        assert_eq!(
+            resolve_live_models_endpoint(
+                "swiss-ai-platform",
+                Some("https://api.swisscom.com/layer/tenant/model/v1"),
+            ),
+            Some("https://api.swisscom.com/layer/tenant/model/v1/models".to_string())
         );
     }
 
@@ -7465,6 +7536,14 @@ mod tests {
         assert_eq!(provider_env_var("anthropic"), "ANTHROPIC_API_KEY");
         assert_eq!(provider_env_var("openai-codex"), "OPENAI_API_KEY");
         assert_eq!(provider_env_var("openai"), "OPENAI_API_KEY");
+        assert_eq!(
+            provider_env_var("swiss-ai-platform"),
+            "SWISS_AI_PLATFORM_API_KEY"
+        );
+        assert_eq!(
+            provider_env_var("swiss_ai_platform"),
+            "SWISS_AI_PLATFORM_API_KEY"
+        );
         assert_eq!(provider_env_var("ollama"), "OLLAMA_API_KEY");
         assert_eq!(provider_env_var("llamacpp"), "LLAMACPP_API_KEY");
         assert_eq!(provider_env_var("llama.cpp"), "LLAMACPP_API_KEY");
