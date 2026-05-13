@@ -37,6 +37,7 @@
 - [Streaming](./providers/streaming.md)
 - [Fallback & routing](./providers/fallback-and-routing.md)
 - [Provider catalog](./providers/catalog.md)
+- [Swiss AI Platform](./providers/swiss-ai-platform.md)
 - [Custom providers](./providers/custom.md)
 
 # Channels
