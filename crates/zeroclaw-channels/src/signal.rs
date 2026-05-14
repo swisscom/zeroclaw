@@ -3,6 +3,7 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -10,6 +11,7 @@ use uuid::Uuid;
 use zeroclaw_api::channel::{
     Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
 };
+use zeroclaw_api::media::{MediaAttachment, MediaKind};
 
 const GROUP_TARGET_PREFIX: &str = "group:";
 
@@ -71,13 +73,29 @@ struct DataMessage {
     #[serde(rename = "groupInfo", default)]
     group_info: Option<GroupInfo>,
     #[serde(default)]
-    attachments: Option<Vec<serde_json::Value>>,
+    attachments: Option<Vec<SignalAttachment>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct GroupInfo {
     #[serde(rename = "groupId", default)]
     group_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SignalAttachment {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(rename = "contentType", default)]
+    content_type: Option<String>,
+    #[serde(rename = "customFilename", default)]
+    custom_filename: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(rename = "storedFilename", default)]
+    stored_filename: Option<String>,
+    #[serde(rename = "voiceNote", default)]
+    voice_note: Option<bool>,
 }
 
 impl SignalChannel {
@@ -195,6 +213,153 @@ impl SignalChannel {
         }
     }
 
+    fn attachment_path(attachment: &SignalAttachment) -> Option<&str> {
+        attachment
+            .stored_filename
+            .as_deref()
+            .or(attachment.id.as_deref())
+            .or(attachment.filename.as_deref())
+            .filter(|path| !path.trim().is_empty())
+    }
+
+    fn extension_from_mime(mime_type: Option<&str>) -> &'static str {
+        let Some(mime) = mime_type else {
+            return "bin";
+        };
+        let lower = mime.to_ascii_lowercase();
+        if lower.contains("ogg") || lower.contains("opus") {
+            "ogg"
+        } else if lower.contains("mp4") || lower.contains("m4a") {
+            "m4a"
+        } else if lower.contains("mpeg") || lower.contains("mp3") {
+            "mp3"
+        } else if lower.contains("aac") {
+            "aac"
+        } else if lower.contains("wav") {
+            "wav"
+        } else if lower.contains("webm") {
+            "webm"
+        } else if lower.contains("png") {
+            "png"
+        } else if lower.contains("jpeg") || lower.contains("jpg") {
+            "jpg"
+        } else {
+            "bin"
+        }
+    }
+
+    fn attachment_file_name(attachment: &SignalAttachment, index: usize) -> String {
+        if let Some(name) = attachment
+            .custom_filename
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+        {
+            return name.to_string();
+        }
+
+        if let Some(name) = attachment
+            .filename
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+        {
+            return name.to_string();
+        }
+
+        if let Some(path) = attachment
+            .stored_filename
+            .as_deref()
+            .or(attachment.id.as_deref())
+            && let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str())
+        {
+            return name.to_string();
+        }
+
+        let prefix = if attachment.voice_note == Some(true) {
+            "voice"
+        } else {
+            "attachment"
+        };
+        let ext = Self::extension_from_mime(attachment.content_type.as_deref());
+        format!("{prefix}-{index}.{ext}")
+    }
+
+    fn attachment_read_candidates(path: &str, mime_type: Option<&str>) -> Vec<PathBuf> {
+        let raw = PathBuf::from(path);
+        if raw.is_absolute() {
+            return vec![raw];
+        }
+
+        let mut candidates = vec![raw.clone()];
+        let ext = Self::extension_from_mime(mime_type);
+        if raw.extension().is_none() && ext != "bin" {
+            candidates.push(raw.with_extension(ext));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            for base in [
+                home.join(".local")
+                    .join("share")
+                    .join("signal-cli")
+                    .join("attachments"),
+                home.join(".config").join("signal-cli").join("attachments"),
+            ] {
+                let candidate = base.join(path);
+                candidates.push(candidate.clone());
+                if candidate.extension().is_none() && ext != "bin" {
+                    candidates.push(candidate.with_extension(ext));
+                }
+            }
+        }
+        candidates
+    }
+
+    fn read_attachment(path: &str, mime_type: Option<&str>) -> std::io::Result<Vec<u8>> {
+        let mut last_err = None;
+        for candidate in Self::attachment_read_candidates(path, mime_type) {
+            match std::fs::read(&candidate) {
+                Ok(data) => return Ok(data),
+                Err(err) => last_err = Some(err),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "attachment path not found")
+        }))
+    }
+
+    fn media_attachments(&self, data_msg: &DataMessage) -> Vec<MediaAttachment> {
+        if self.ignore_attachments {
+            return Vec::new();
+        }
+
+        let Some(attachments) = data_msg.attachments.as_ref() else {
+            return Vec::new();
+        };
+
+        attachments
+            .iter()
+            .enumerate()
+            .filter_map(|(index, attachment)| {
+                let path = Self::attachment_path(attachment)?;
+                match Self::read_attachment(path, attachment.content_type.as_deref()) {
+                    Ok(data) => Some(MediaAttachment {
+                        file_name: Self::attachment_file_name(attachment, index),
+                        data,
+                        mime_type: attachment.content_type.clone(),
+                    }),
+                    Err(err) => {
+                        tracing::warn!(
+                            path,
+                            error = %err,
+                            "Signal: failed to read received attachment"
+                        );
+                        None
+                    }
+                }
+            })
+            .collect()
+    }
+
     /// Send a JSON-RPC request to signal-cli daemon.
     async fn rpc_request(
         &self,
@@ -252,15 +417,6 @@ impl SignalChannel {
 
         let data_msg = envelope.data_message.as_ref()?;
 
-        // Skip attachment-only messages when configured
-        if self.ignore_attachments {
-            let has_attachments = data_msg.attachments.as_ref().is_some_and(|a| !a.is_empty());
-            if has_attachments && data_msg.message.is_none() {
-                return None;
-            }
-        }
-
-        let text = data_msg.message.as_deref().filter(|t| !t.is_empty())?;
         let sender = Self::sender(envelope)?;
 
         if !self.is_sender_allowed(&sender) {
@@ -272,6 +428,25 @@ impl SignalChannel {
         }
 
         let target = self.reply_target(data_msg, &sender);
+        let attachments = self.media_attachments(data_msg);
+        let text = data_msg.message.as_deref().unwrap_or("").trim();
+
+        if text.is_empty() && attachments.is_empty() {
+            return None;
+        }
+
+        let content = if text.is_empty() {
+            if attachments
+                .iter()
+                .any(|attachment| attachment.kind() == MediaKind::Audio)
+            {
+                "[Voice message]".to_string()
+            } else {
+                "[Attachment]".to_string()
+            }
+        } else {
+            text.to_string()
+        };
 
         let timestamp = data_msg
             .timestamp
@@ -290,12 +465,12 @@ impl SignalChannel {
             id: format!("sig_{timestamp}"),
             sender: sender.clone(),
             reply_target: target,
-            content: text.to_string(),
+            content,
             channel: "signal".to_string(),
             timestamp: timestamp / 1000, // millis → secs
             thread_ts: None,
             interruption_scope_id: None,
-            attachments: vec![],
+            attachments,
         })
     }
 }
@@ -929,12 +1104,123 @@ mod tests {
                 message: None,
                 timestamp: Some(1_700_000_000_000),
                 group_info: None,
-                attachments: Some(vec![serde_json::json!({"contentType": "image/png"})]),
+                attachments: Some(vec![SignalAttachment {
+                    id: None,
+                    content_type: Some("image/png".to_string()),
+                    custom_filename: None,
+                    filename: None,
+                    stored_filename: None,
+                    voice_note: None,
+                }]),
             }),
             story_message: None,
             timestamp: Some(1_700_000_000_000),
         };
         assert!(ch.process_envelope(&env).is_none());
+    }
+
+    #[test]
+    fn process_envelope_accepts_attachment_only_voice_note() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "zeroclaw-signal-voice-test-{}.m4a",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, b"fake audio bytes").unwrap();
+
+        let ch = SignalChannel::new(
+            "http://127.0.0.1:8686".to_string(),
+            "+1234567890".to_string(),
+            Some("dm".to_string()),
+            vec!["*".to_string()],
+            false,
+            false,
+        );
+        let env = Envelope {
+            source: Some("+1111111111".to_string()),
+            source_number: Some("+1111111111".to_string()),
+            data_message: Some(DataMessage {
+                message: None,
+                timestamp: Some(1_700_000_000_000),
+                group_info: None,
+                attachments: Some(vec![SignalAttachment {
+                    id: None,
+                    content_type: Some("audio/mp4".to_string()),
+                    custom_filename: None,
+                    filename: None,
+                    stored_filename: Some(path.to_string_lossy().to_string()),
+                    voice_note: Some(true),
+                }]),
+            }),
+            story_message: None,
+            timestamp: Some(1_700_000_000_000),
+        };
+
+        let msg = ch.process_envelope(&env).unwrap();
+        assert_eq!(msg.content, "[Voice message]");
+        assert_eq!(msg.attachments.len(), 1);
+        assert_eq!(msg.attachments[0].data, b"fake audio bytes");
+        assert_eq!(msg.attachments[0].mime_type.as_deref(), Some("audio/mp4"));
+        assert!(msg.attachments[0].file_name.ends_with(".m4a"));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn process_envelope_preserves_text_with_attachment() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "zeroclaw-signal-audio-caption-test-{}.ogg",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, b"voice with caption").unwrap();
+
+        let ch = SignalChannel::new(
+            "http://127.0.0.1:8686".to_string(),
+            "+1234567890".to_string(),
+            Some("dm".to_string()),
+            vec!["*".to_string()],
+            false,
+            false,
+        );
+        let env = Envelope {
+            source: Some("+1111111111".to_string()),
+            source_number: Some("+1111111111".to_string()),
+            data_message: Some(DataMessage {
+                message: Some("caption".to_string()),
+                timestamp: Some(1_700_000_000_000),
+                group_info: None,
+                attachments: Some(vec![SignalAttachment {
+                    id: None,
+                    content_type: Some("audio/ogg; codecs=opus".to_string()),
+                    custom_filename: Some("note.ogg".to_string()),
+                    filename: None,
+                    stored_filename: Some(path.to_string_lossy().to_string()),
+                    voice_note: Some(true),
+                }]),
+            }),
+            story_message: None,
+            timestamp: Some(1_700_000_000_000),
+        };
+
+        let msg = ch.process_envelope(&env).unwrap();
+        assert_eq!(msg.content, "caption");
+        assert_eq!(msg.attachments.len(), 1);
+        assert_eq!(msg.attachments[0].file_name, "note.ogg");
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn attachment_read_candidates_include_signal_cli_dirs_for_relative_paths() {
+        let candidates = SignalChannel::attachment_read_candidates("voice", Some("audio/mp4"));
+        assert!(candidates.contains(&PathBuf::from("voice")));
+        assert!(candidates.contains(&PathBuf::from("voice.m4a")));
+        assert!(
+            candidates
+                .iter()
+                .any(|path| path.ends_with("signal-cli/attachments/voice.m4a"))
+        );
     }
 
     #[test]
